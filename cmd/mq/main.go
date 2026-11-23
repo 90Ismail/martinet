@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -108,7 +109,17 @@ func main() {
 	ctx, stop := platform.SignalContext()
 	defer stop()
 
-	b := mq.New(uint32(platform.EnvInt("MQ_MAX_RECEIVES", 10)))
+	maxReceives := uint32(platform.EnvInt("MQ_MAX_RECEIVES", 10))
+	b := mq.New(maxReceives)
+	if dir := platform.Env("MQ_DATA_DIR", ""); dir != "" {
+		var err error
+		if b, err = mq.Open(filepath.Join(dir, "mq.journal"), maxReceives, platform.Env("MQ_FSYNC", "") == "1"); err != nil {
+			log.Error("journal", "err", err)
+			return
+		}
+		defer b.Close()
+		log.Info("journal recovered", "dir", dir, "queues", len(b.Stats()))
+	}
 	gs, hs := platform.GRPCServer()
 	mqv1.RegisterMQServer(gs, &server{b: b})
 	if err := platform.ServeGRPC(ctx, log, platform.Env("GRPC_ADDR", ":7072"), gs, hs); err != nil {
@@ -118,6 +129,9 @@ func main() {
 	platform.ServeMetrics(ctx, log, platform.Env("METRICS_ADDR", ":9100"), nil)
 	go func() {
 		for range time.Tick(5 * time.Second) {
+			if err := b.JournalErr(); err != nil {
+				log.Error("journal write failed; state is no longer durable", "err", err)
+			}
 			for _, q := range b.Stats() {
 				depth.WithLabelValues(q.Name, "ready").Set(float64(q.Ready))
 				depth.WithLabelValues(q.Name, "delayed").Set(float64(q.Delayed))

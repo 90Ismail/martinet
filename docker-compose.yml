@@ -42,6 +42,8 @@ services:
     command: ["mq"]
     environment:
       MQ_MAX_RECEIVES: "10"
+      MQ_DATA_DIR: /data
+    volumes: ["mq-data:/data"]
     ports: ["7072:7072"]
     restart: unless-stopped
 
@@ -136,3 +138,4 @@ services:
 
 volumes:
   carnet-data:
+  mq-data:

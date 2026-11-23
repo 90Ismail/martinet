@@ -13,8 +13,8 @@
 //
 // Delivery is at-least-once: a consumer that crashes after doing the work
 // but before Ack gets the message redelivered when its lease expires.
-// State is in memory only: restarting mq loses queued messages (fine for
-// the experiment; a real one would append every transition to a log).
+// New keeps state in memory only; Open (journal.go) also appends every
+// transition to a log so queued messages survive a restart.
 package mq
 
 import (
@@ -83,6 +83,7 @@ type Broker struct {
 	queues      map[string]*queue
 	maxReceives uint32
 	now         func() time.Time
+	j           *journal // nil = in-memory only
 }
 
 var ErrUnknownReceipt = errors.New("mq: unknown or expired receipt")
@@ -119,9 +120,12 @@ func (q *queue) wake() {
 
 func (b *Broker) enqueue(q *queue, m *Message, delay time.Duration) {
 	if delay > 0 {
-		heap.Push(&q.delayed, delayed{msg: m, visible: b.now().Add(delay)})
+		vis := b.now().Add(delay)
+		b.logPut(q.name, m, vis)
+		heap.Push(&q.delayed, delayed{msg: m, visible: vis})
 		return
 	}
+	b.logPut(q.name, m, time.Time{})
 	q.ready = append(q.ready, m)
 	q.wake()
 }
@@ -167,6 +171,7 @@ func (b *Broker) deadLetter(q *queue, m *Message, reason string) {
 	q.stats.DeadLettered++
 	d := b.q(DLQName(q.name))
 	d.stats.Sent++
+	b.logPut(d.name, m, time.Time{})
 	d.ready = append(d.ready, m)
 }
 
@@ -187,6 +192,7 @@ func (b *Broker) Receive(queue string, max int, visibility, wait time.Duration) 
 				b.deadLetter(q, m, "max receives exceeded")
 				continue
 			}
+			b.j.write(record{Op: "recv", ID: m.ID, Count: m.ReceiveCount})
 			m.Receipt = newID()
 			q.inflight[m.Receipt] = lease{msg: m, deadline: b.now().Add(visibility)}
 			out = append(out, *m)
@@ -218,9 +224,10 @@ func (b *Broker) take(queue, receipt string) (*queue, *Message, error) {
 func (b *Broker) Ack(queue, receipt string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	q, _, err := b.take(queue, receipt)
+	q, m, err := b.take(queue, receipt)
 	if err == nil {
 		q.stats.Acked++
+		b.j.write(record{Op: "del", ID: m.ID})
 	}
 	return err
 }
@@ -274,6 +281,7 @@ func (b *Broker) Redrive(queue string, max int, match func(*Message) bool) int {
 			m.ReceiveCount = 0
 			delete(m.Attributes, "dead_reason")
 			delete(m.Attributes, "dead_at_ms")
+			b.logPut(q.name, m, time.Time{})
 			q.ready = append(q.ready, m)
 			moved++
 		} else {
