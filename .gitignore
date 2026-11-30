@@ -4,6 +4,9 @@
 *.o
 *.a
 
+# parquetlab archives
+*.mcol
+
 # terraform
 .terraform/
 *.tfstate

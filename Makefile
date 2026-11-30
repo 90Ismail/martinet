@@ -4,7 +4,7 @@ CPP_IMAGE ?= martinet-cpp:dev
 KIND_CLUSTER ?= martinet
 BREW := $(shell command -v brew >/dev/null && brew --prefix)
 
-.PHONY: help proto build cpp test test-go test-cpp bench images up down logs e2e chaos \
+.PHONY: help proto build cpp test test-go test-cpp bench images up down logs e2e chaos parquet \
         tf-local k8s-load k8s-apply k8s-delete fmt lint clean
 
 help: ## show targets
@@ -54,6 +54,9 @@ e2e: build ## publish a few events and show what happened
 chaos: build ## kill components under load; verify nothing is lost
 	./scripts/chaos.sh
 
+parquet: build ## Parquet encodings benchmark on synthetic attempts
+	./bin/parquetlab bench
+
 tf-local: ## create the kind cluster + operators with Terraform
 	cd terraform/envs/local && terraform init -input=false && terraform apply -auto-approve
 
@@ -67,7 +70,7 @@ k8s-delete:
 	kubectl delete -k deploy/k8s/overlays/local --ignore-not-found
 
 fmt: ## format everything
-	gofmt -w cmd internal
+	gofmt -w cmd internal parquet
 	terraform fmt -recursive terraform
 	command -v clang-format >/dev/null && find cpp -path cpp/build -prune -o \( -name '*.cc' -o -name '*.h' \) -print | xargs clang-format -i || true
 
