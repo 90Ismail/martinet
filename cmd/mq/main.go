@@ -118,7 +118,12 @@ func main() {
 			return
 		}
 		defer b.Close()
-		log.Info("journal recovered", "dir", dir, "queues", len(b.Stats()))
+		rec := b.Recovered()
+		log.Info("journal recovered", "dir", dir, "queues", len(b.Stats()), "records", rec.Records,
+			"legacy", rec.Legacy, "torn_tail", rec.Torn)
+		if rec.Corrupt > 0 {
+			log.Warn("journal had corrupt records; skipped them", "skipped", rec.Corrupt, "original", rec.Backup)
+		}
 	}
 	gs, hs := platform.GRPCServer()
 	mqv1.RegisterMQServer(gs, &server{b: b})

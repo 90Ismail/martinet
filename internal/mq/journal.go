@@ -2,7 +2,8 @@ package mq
 
 // Durability: an append-only journal of queue transitions.
 //
-// Every change that matters after a restart is one JSON line:
+// Every change that matters after a restart is one line: a CRC32C of the
+// JSON record, a space, then the record itself.
 //
 //	put   a message is (re)queued: Send, Nack, dead-letter, redrive
 //	recv  a message was leased (its receive count went up)
@@ -17,16 +18,26 @@ package mq
 // Each record is a single write(2), so a crashed process (kill -9) loses
 // nothing: the bytes are already in the OS page cache. Surviving a power
 // cut would also need an fsync per record (MQ_FSYNC=1), which costs a lot
-// of throughput. A torn last line (crash mid-write) is detected and dropped.
+// of throughput.
+//
+// Replay tells two kinds of damage apart:
+//
+//	torn tail   the last line has no newline: mq died mid-write. Dropped.
+//	corruption  a complete line whose checksum is wrong: a flipped bit on
+//	            disk. Only that record is skipped, and the journal as found
+//	            is kept next to it as <path>.corrupt before compaction.
 
 import (
 	"bufio"
 	"container/heap"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"sort"
+	"strconv"
 	"time"
 )
 
@@ -41,18 +52,55 @@ type record struct {
 	Visible int64             `json:"v,omitempty"` // visible at, unix ms (0 = now)
 }
 
+var castagnoli = crc32.MakeTable(crc32.Castagnoli) // same CRC as carnet's WAL
+
+var errChecksum = errors.New("mq journal: checksum mismatch")
+
+// encode renders one journal line: "<crc32c, 8 hex digits> <json>\n".
+func encode(r record) []byte {
+	js, _ := json.Marshal(r)
+	line := fmt.Appendf(make([]byte, 0, len(js)+10), "%08x ", crc32.Checksum(js, castagnoli))
+	return append(append(line, js...), '\n')
+}
+
+// decode parses one line without its newline. Lines from before checksums
+// start with '{' and are accepted as they are (legacy); compaction then
+// rewrites them in the new format.
+func decode(line []byte) (r record, legacy bool, err error) {
+	if len(line) > 0 && line[0] == '{' {
+		return r, true, json.Unmarshal(line, &r)
+	}
+	if len(line) < 10 || line[8] != ' ' {
+		return r, false, errChecksum
+	}
+	sum, err := strconv.ParseUint(string(line[:8]), 16, 32)
+	if err != nil || uint32(sum) != crc32.Checksum(line[9:], castagnoli) {
+		return r, false, errChecksum
+	}
+	return r, false, json.Unmarshal(line[9:], &r)
+}
+
+// Recovery is what replay found in the journal; mq logs it at startup.
+type Recovery struct {
+	Records int    // good records replayed
+	Legacy  int    // of those, lines written before checksums existed
+	Corrupt int    // complete lines skipped because they failed the checksum
+	Torn    bool   // the last line was cut short by a crash and dropped
+	Backup  string // the journal as found, kept when Corrupt > 0
+}
+
 type journal struct {
 	f     *os.File
 	fsync bool
 	err   error // first write error; surfaced via Broker.JournalErr
+	rec   Recovery
 }
 
 func (j *journal) write(r record) {
 	if j == nil || j.err != nil {
 		return
 	}
-	line, _ := json.Marshal(r)
-	if _, err := j.f.Write(append(line, '\n')); err != nil {
+	if _, err := j.f.Write(encode(r)); err != nil {
 		j.err = err
 		return
 	}
@@ -65,9 +113,15 @@ func (j *journal) write(r record) {
 // the file is recovered first. fsync forces every record to disk.
 func Open(path string, maxReceives uint32, fsync bool) (*Broker, error) {
 	b := New(maxReceives)
-	live, err := replay(path)
+	live, rec, err := replay(path)
 	if err != nil {
 		return nil, err
+	}
+	if rec.Corrupt > 0 { // compaction would erase the evidence: keep a copy
+		rec.Backup = path + ".corrupt"
+		if err := copyFile(path, rec.Backup); err != nil {
+			return nil, err
+		}
 	}
 	b.restore(live)
 	if err := compact(path, live); err != nil {
@@ -77,7 +131,7 @@ func Open(path string, maxReceives uint32, fsync bool) (*Broker, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.j = &journal{f: f, fsync: fsync}
+	b.j = &journal{f: f, fsync: fsync, rec: rec}
 	return b, nil
 }
 
@@ -86,38 +140,45 @@ type liveMsg struct {
 	seq int // position of the last put: keeps FIFO order on restore
 }
 
-func replay(path string) ([]liveMsg, error) {
+func replay(path string) ([]liveMsg, Recovery, error) {
+	var rec Recovery
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, rec, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, rec, err
 	}
 	defer f.Close()
 	live := map[string]*liveMsg{}
-	r := bufio.NewReader(f)
+	br := bufio.NewReader(f)
 	for seq := 0; ; seq++ {
-		line, err := r.ReadBytes('\n')
-		if err == io.EOF { // no trailing newline: a torn write, drop it
+		line, err := br.ReadBytes('\n')
+		if err == io.EOF {
+			rec.Torn = len(line) > 0
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, rec, err
 		}
-		var rec record
-		if json.Unmarshal(line, &rec) != nil {
-			break // corrupt tail; everything before it is good
+		r, legacy, err := decode(line[:len(line)-1])
+		if err != nil {
+			rec.Corrupt++ // skip just this record; later ones are still good
+			continue
 		}
-		switch rec.Op {
+		rec.Records++
+		if legacy {
+			rec.Legacy++
+		}
+		switch r.Op {
 		case "put":
-			live[rec.ID] = &liveMsg{record: rec, seq: seq}
+			live[r.ID] = &liveMsg{record: r, seq: seq}
 		case "recv":
-			if m, ok := live[rec.ID]; ok {
-				m.Count = rec.Count
+			if m, ok := live[r.ID]; ok {
+				m.Count = r.Count
 			}
 		case "del":
-			delete(live, rec.ID)
+			delete(live, r.ID)
 		}
 	}
 	out := make([]liveMsg, 0, len(live))
@@ -125,7 +186,7 @@ func replay(path string) ([]liveMsg, error) {
 		out = append(out, *m)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].seq < out[j].seq })
-	return out, nil
+	return out, rec, nil
 }
 
 // compact atomically replaces the journal with one put per live message.
@@ -138,13 +199,26 @@ func compact(path string, live []liveMsg) error {
 	w := bufio.NewWriter(f)
 	for _, m := range live {
 		m.Op = "put"
-		line, _ := json.Marshal(m.record)
-		w.Write(append(line, '\n'))
+		w.Write(encode(m.record))
 	}
 	if err := errors.Join(w.Flush(), f.Sync(), f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Sync(), out.Close())
 }
 
 func (b *Broker) restore(live []liveMsg) {
@@ -168,6 +242,14 @@ func (b *Broker) logPut(queue string, m *Message, visible time.Time) {
 		r.Visible = visible.UnixMilli()
 	}
 	b.j.write(r)
+}
+
+// Recovered reports what replay found when the broker was opened.
+func (b *Broker) Recovered() Recovery {
+	if b.j == nil {
+		return Recovery{}
+	}
+	return b.j.rec
 }
 
 // JournalErr reports the first journal write failure, if any.

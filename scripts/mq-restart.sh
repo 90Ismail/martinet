@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 say() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 
-say "unit tests: restart, DLQ survival, compaction, torn tail"
+say "unit tests: restart, DLQ survival, compaction, torn tail, checksums"
 go test -count=1 -run Journal -v ./internal/mq/ | grep -E '^(=== RUN|--- |ok|FAIL)'
 
 if ! docker compose ps --status running mq 2>/dev/null | grep -q mq; then
