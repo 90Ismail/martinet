@@ -13,7 +13,7 @@ The name is French for the swift, a bird that almost never lands.
 | Piece | The idea it taught me |
 |---|---|
 | **the services** (Go) | Idempotency, "at-least-once" delivery, and keeping a log as the source of truth |
-| **mq** (Go) | How a message queue works inside: leases, delayed retries, a dead letter queue, and a journal that survives crashes |
+| **mq** (Go) | How a message queue works inside: leases, delayed retries, a dead letter queue, a journal that survives crashes, and a fair share for every tenant |
 | **pouls** (C++) | Stream processing: counting failures in time windows, even when events arrive late |
 | **carnet** (C++) | How databases store data: a log-structured merge-tree with a write-ahead log, sorted files, bloom filters and compaction |
 | **parquet** (Go) | How analytics files stay small: Parquet's column encodings, benchmarked on Martinet's own data |
@@ -189,6 +189,35 @@ parquetlab cat   -in attempts.mcol -col http_status
 
 The file is a small format of my own (columns, then a JSON footer, like Parquet's layout but without its Thrift metadata), not a real `.parquet` file.
 
+## Experiment 8: one noisy tenant
+
+Back to the queue. Every delivery for every tenant waits in the same `deliveries` queue, and the first `mq` served it strictly in arrival order. So when one tenant published 10,000 events, a second tenant's single event waited behind all 10,000 of them. Nothing was broken, it was just slow for everyone who wasn't the noisy one.
+
+Now `mq` keeps one FIFO lane per tenant and serves the lanes round robin ([`internal/mq/fair.go`](internal/mq/fair.go)):
+
+```
+lanes:  acme   [a1 a2 a3 a4 a5]      served: a1 b1 c1 a2 b2 a3 a4 a5
+        bolt   [b1 b2]
+        crane  [c1]
+```
+
+fanout and courier tag every job with a `tenant` attribute, and `MQ_SHARE_BY` picks the attribute to share by (`tenant` by default, empty for the old FIFO). From `TestNoisyNeighbour`, with 1,000 jobs from one tenant queued just before 5 from another:
+
+| | jobs a worker takes before the quiet tenant is fully served |
+|---|---|
+| FIFO | 1,005 |
+| fair | 10 |
+
+What I learned building it:
+- **Only ready messages count.** A tenant with nothing waiting has no lane, so it can't save up turns while idle and spend them all at once later.
+- **Where a new lane goes matters.** At first a new tenant took the very next turn. But then a stream of one-off tenants could keep cutting in front of a busy one forever. Now a new lane joins at the end of the current round, so it waits at most one round.
+- **Fair by message isn't fair by time.** Round robin hands out messages, not courier time. A tenant whose endpoint takes 10 seconds to answer still holds couriers far longer than one that answers in 10ms. Fixing that means counting in-flight leases per tenant, or giving slow tenants a smaller budget, like deficit round robin does.
+- **Order is only kept inside a lane.** Two events from the same tenant still go out in the order they were queued, but there's no single global order any more. `Peek` (and so `martinetctl dlq list`) shows the order `Receive` would hand messages out.
+
+```bash
+go test ./internal/mq -run NoisyNeighbour -v
+```
+
 ## Run it
 
 You need Docker and Go.
@@ -211,7 +240,7 @@ Other ways to run it:
 
 ```
 cmd/courier     the delivery loop   process() is the heart of it
-internal/mq     message queue       broker.go, then journal.go for durability
+internal/mq     message queue       broker.go, then journal.go for durability, fair.go for tenants
 cpp/pouls       stream processor    start with src/window.cc
 cpp/carnet      storage engine      start with src/db.cc
 parquet         column encodings    delta.go, then encoding.go for dictionaries
@@ -222,4 +251,4 @@ docs/           diagrams + BigQuery queries
 
 - Write real `.parquet` files (page headers and Thrift metadata) that DuckDB and BigQuery can open directly.
 - Replicate carnet across three nodes with Raft.
-- Give each tenant a fair share of the queue, so one noisy tenant can't slow everyone else down.
+- Share courier time fairly, not just messages: cap how many leases one tenant can hold at once.

@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -19,6 +20,10 @@ import (
 var depth = promauto.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "martinet_mq_messages", Help: "Messages per queue and state.",
 }, []string{"queue", "state"})
+
+var lanes = promauto.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "martinet_mq_ready_lanes", Help: "Tenants (or other MQ_SHARE_BY values) with messages ready, per queue.",
+}, []string{"queue"})
 
 type server struct {
 	mqv1.UnimplementedMQServer
@@ -125,6 +130,15 @@ func main() {
 			log.Warn("journal had corrupt records; skipped them", "skipped", rec.Corrupt, "original", rec.Backup)
 		}
 	}
+	// Share each queue round robin between tenants, so one noisy tenant
+	// can't make the rest wait. MQ_SHARE_BY= (empty) is plain FIFO.
+	shareBy, set := os.LookupEnv("MQ_SHARE_BY")
+	if !set {
+		shareBy = "tenant"
+	}
+	b.ShareBy(shareBy)
+	log.Info("fair sharing", "by", shareBy)
+
 	gs, hs := platform.GRPCServer()
 	mqv1.RegisterMQServer(gs, &server{b: b})
 	if err := platform.ServeGRPC(ctx, log, platform.Env("GRPC_ADDR", ":7072"), gs, hs); err != nil {
@@ -141,6 +155,7 @@ func main() {
 				depth.WithLabelValues(q.Name, "ready").Set(float64(q.Ready))
 				depth.WithLabelValues(q.Name, "delayed").Set(float64(q.Delayed))
 				depth.WithLabelValues(q.Name, "in_flight").Set(float64(q.InFlight))
+				lanes.WithLabelValues(q.Name).Set(float64(q.Lanes))
 			}
 		}
 	}()

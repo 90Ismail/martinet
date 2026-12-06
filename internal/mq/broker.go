@@ -2,7 +2,7 @@
 // It replaces RabbitMQ in Martinet so the queue itself is something to learn
 // from, not a black box.
 //
-//	Send ──▶ ready (FIFO) ──Receive──▶ in-flight (leased until deadline)
+//	Send ──▶ ready (fair) ──Receive──▶ in-flight (leased until deadline)
 //	           ▲      ▲                    │      │      │
 //	           │      └── lease expires ───┘      │      │ Ack: gone
 //	           └── delayed (min-heap by time) ◀─ Nack(delay)
@@ -10,6 +10,9 @@
 //	               receive_count > maxReceives or DeadLetter()
 //	                                              ▼
 //	                                       "<queue>.dlq"
+//
+// Ready messages are FIFO per tenant and shared round robin between
+// tenants (fair.go), so one busy tenant can't hold everyone else up.
 //
 // Delivery is at-least-once: a consumer that crashes after doing the work
 // but before Ack gets the message redelivered when its lease expires.
@@ -65,12 +68,13 @@ type lease struct {
 type Stats struct {
 	Name                      string
 	Ready, Delayed, InFlight  int
+	Lanes                     int // keys (tenants) with something ready
 	Sent, Acked, DeadLettered uint64
 }
 
 type queue struct {
 	name     string
-	ready    []*Message
+	ready    ready
 	delayed  delayHeap
 	inflight map[string]lease
 	notify   chan struct{} // closed on new ready messages (long polling)
@@ -84,6 +88,7 @@ type Broker struct {
 	maxReceives uint32
 	now         func() time.Time
 	j           *journal // nil = in-memory only
+	shareBy     string   // attribute ready messages are shared fairly by
 }
 
 var ErrUnknownReceipt = errors.New("mq: unknown or expired receipt")
@@ -106,7 +111,7 @@ func newID() string {
 func (b *Broker) q(name string) *queue {
 	q, ok := b.queues[name]
 	if !ok {
-		q = &queue{name: name, inflight: map[string]lease{}, notify: make(chan struct{})}
+		q = &queue{name: name, ready: newReady(b.laneKey()), inflight: map[string]lease{}, notify: make(chan struct{})}
 		q.stats.Name = name
 		b.queues[name] = q
 	}
@@ -126,7 +131,7 @@ func (b *Broker) enqueue(q *queue, m *Message, delay time.Duration) {
 		return
 	}
 	b.logPut(q.name, m, time.Time{})
-	q.ready = append(q.ready, m)
+	q.ready.push(m)
 	q.wake()
 }
 
@@ -147,13 +152,13 @@ func (b *Broker) promote(q *queue) {
 	now := b.now()
 	moved := false
 	for q.delayed.Len() > 0 && !q.delayed[0].visible.After(now) {
-		q.ready = append(q.ready, heap.Pop(&q.delayed).(delayed).msg)
+		q.ready.push(heap.Pop(&q.delayed).(delayed).msg)
 		moved = true
 	}
 	for r, l := range q.inflight {
 		if now.After(l.deadline) {
 			delete(q.inflight, r)
-			q.ready = append(q.ready, l.msg)
+			q.ready.push(l.msg)
 			moved = true
 		}
 	}
@@ -172,7 +177,7 @@ func (b *Broker) deadLetter(q *queue, m *Message, reason string) {
 	d := b.q(DLQName(q.name))
 	d.stats.Sent++
 	b.logPut(d.name, m, time.Time{})
-	d.ready = append(d.ready, m)
+	d.ready.push(m)
 }
 
 // Receive leases up to max messages for visibility, waiting up to wait for
@@ -184,9 +189,8 @@ func (b *Broker) Receive(queue string, max int, visibility, wait time.Duration) 
 		q := b.q(queue)
 		b.promote(q)
 		var out []Message
-		for len(out) < max && len(q.ready) > 0 {
-			m := q.ready[0]
-			q.ready = q.ready[1:]
+		for len(out) < max && q.ready.Len() > 0 {
+			m := q.ready.pop()
 			m.ReceiveCount++
 			if b.maxReceives > 0 && m.ReceiveCount > b.maxReceives {
 				b.deadLetter(q, m, "max receives exceeded")
@@ -256,14 +260,17 @@ func (b *Broker) DeadLetter(queue, receipt, reason string) error {
 	return nil
 }
 
-// Peek returns copies of up to max ready messages without leasing them.
+// Peek returns copies of up to max ready messages without leasing them, in
+// the order Receive would hand them out.
 func (b *Broker) Peek(queue string, max int) []Message {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	q := b.q(queue)
 	var out []Message
-	for i := 0; i < len(q.ready) && (max <= 0 || i < max); i++ {
-		out = append(out, *q.ready[i])
+	for i, m := range b.q(queue).ready.order() {
+		if max > 0 && i >= max {
+			break
+		}
+		out = append(out, *m)
 	}
 	return out
 }
@@ -274,18 +281,18 @@ func (b *Broker) Redrive(queue string, max int, match func(*Message) bool) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	d, q := b.q(DLQName(queue)), b.q(queue)
-	var keep []*Message
+	keep := newReady(b.laneKey())
 	moved := 0
-	for _, m := range d.ready {
+	for _, m := range d.ready.order() {
 		if (max <= 0 || moved < max) && (match == nil || match(m)) {
 			m.ReceiveCount = 0
 			delete(m.Attributes, "dead_reason")
 			delete(m.Attributes, "dead_at_ms")
 			b.logPut(q.name, m, time.Time{})
-			q.ready = append(q.ready, m)
+			q.ready.push(m)
 			moved++
 		} else {
-			keep = append(keep, m)
+			keep.push(m)
 		}
 	}
 	d.ready = keep
@@ -303,7 +310,8 @@ func (b *Broker) Stats() []Stats {
 	for _, q := range b.queues {
 		b.promote(q)
 		s := q.stats
-		s.Ready, s.Delayed, s.InFlight = len(q.ready), q.delayed.Len(), len(q.inflight)
+		s.Ready, s.Delayed, s.InFlight = q.ready.Len(), q.delayed.Len(), len(q.inflight)
+		s.Lanes = q.ready.Lanes()
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

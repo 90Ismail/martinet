@@ -123,7 +123,7 @@ func (c *courier) process(ctx context.Context, m *mqv1.Message) {
 		next, _ := proto.Marshal(&job)
 		// Send the next attempt first, then ack this one: a crash in between
 		// duplicates the job (fine, at-least-once) instead of losing it.
-		if err = c.broker.Retry(ctx, job.DeliveryId, job.SubscriptionId, job.Attempt, tier.Delay, next); err == nil {
+		if err = c.broker.Retry(ctx, job.Event.TenantId, job.DeliveryId, job.SubscriptionId, job.Attempt, tier.Delay, next); err == nil {
 			err = c.broker.Ack(ctx, m.Receipt)
 		}
 	case retry.DeadLetter:

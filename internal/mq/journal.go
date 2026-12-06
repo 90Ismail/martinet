@@ -230,7 +230,7 @@ func (b *Broker) restore(live []liveMsg) {
 		if vis := time.UnixMilli(r.Visible); r.Visible > 0 && vis.After(now) {
 			heap.Push(&q.delayed, delayed{msg: m, visible: vis})
 		} else {
-			q.ready = append(q.ready, m)
+			q.ready.push(m)
 		}
 	}
 }

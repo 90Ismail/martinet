@@ -135,7 +135,7 @@ func (f *fanout) handle(ctx context.Context, r eventlog.Record) error {
 			FirstEnqueuedMs: time.Now().UnixMilli(),
 		}
 		b, _ := proto.Marshal(job)
-		if err := f.broker.Enqueue(ctx, job.DeliveryId, s.Id, 1, b); err != nil {
+		if err := f.broker.Enqueue(ctx, ev.TenantId, job.DeliveryId, s.Id, 1, b); err != nil {
 			return fmt.Errorf("enqueue %s: %w", job.DeliveryId, err)
 		}
 		n++

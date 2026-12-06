@@ -25,6 +25,7 @@ const (
 	DLQ       = "deliveries.dlq"
 
 	AttrDeliveryID     = "delivery_id"
+	AttrTenant         = "tenant" // mq shares the queue fairly between tenants
 	AttrSubscriptionID = "subscription_id"
 	AttrAttempt        = "attempt"
 	AttrReason         = "dead_reason"
@@ -48,19 +49,20 @@ func Dial(addr string) (*Client, error) {
 func (c *Client) Close()             { _ = c.conn.Close() }
 func (c *Client) Raw() mqv1.MQClient { return c.mq }
 
-func attrs(deliveryID, subID string, attempt uint32) map[string]string {
-	return map[string]string{AttrDeliveryID: deliveryID, AttrSubscriptionID: subID, AttrAttempt: strconv.Itoa(int(attempt))}
+func attrs(tenant, deliveryID, subID string, attempt uint32) map[string]string {
+	return map[string]string{AttrTenant: tenant, AttrDeliveryID: deliveryID, AttrSubscriptionID: subID,
+		AttrAttempt: strconv.Itoa(int(attempt))}
 }
 
 // Enqueue sends a job for immediate delivery.
-func (c *Client) Enqueue(ctx context.Context, deliveryID, subID string, attempt uint32, body []byte) error {
-	_, err := c.mq.Send(ctx, &mqv1.SendRequest{Queue: MainQueue, Body: body, Attributes: attrs(deliveryID, subID, attempt)})
+func (c *Client) Enqueue(ctx context.Context, tenant, deliveryID, subID string, attempt uint32, body []byte) error {
+	_, err := c.mq.Send(ctx, &mqv1.SendRequest{Queue: MainQueue, Body: body, Attributes: attrs(tenant, deliveryID, subID, attempt)})
 	return err
 }
 
 // Retry sends the (updated) job again, invisible for delay.
-func (c *Client) Retry(ctx context.Context, deliveryID, subID string, attempt uint32, delay time.Duration, body []byte) error {
-	_, err := c.mq.Send(ctx, &mqv1.SendRequest{Queue: MainQueue, Body: body, Attributes: attrs(deliveryID, subID, attempt),
+func (c *Client) Retry(ctx context.Context, tenant, deliveryID, subID string, attempt uint32, delay time.Duration, body []byte) error {
+	_, err := c.mq.Send(ctx, &mqv1.SendRequest{Queue: MainQueue, Body: body, Attributes: attrs(tenant, deliveryID, subID, attempt),
 		DelayMs: delay.Milliseconds()})
 	return err
 }
