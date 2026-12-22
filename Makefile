@@ -14,7 +14,7 @@ proto: ## regenerate Go protobuf/gRPC code
 	protoc --proto_path=proto \
 	  --go_out=gen --go_opt=module=github.com/90Ismail/martinet/gen \
 	  --go-grpc_out=gen --go-grpc_opt=module=github.com/90Ismail/martinet/gen \
-	  proto/carnet/v1/carnet.proto proto/martinet/v1/martinet.proto
+	  proto/carnet/v1/carnet.proto proto/martinet/v1/martinet.proto proto/mq/v1/mq.proto
 
 build: ## build Go binaries into bin/
 	go build -o bin/ ./cmd/...

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "martinet": {
+      "command": "go",
+      "args": ["run", "./cmd/martinet-mcp"]
+    }
+  }
+}

@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	MQ_Send_FullMethodName       = "/mq.v1.MQ/Send"
+	MQ_SendStream_FullMethodName = "/mq.v1.MQ/SendStream"
 	MQ_Receive_FullMethodName    = "/mq.v1.MQ/Receive"
 	MQ_Ack_FullMethodName        = "/mq.v1.MQ/Ack"
 	MQ_Nack_FullMethodName       = "/mq.v1.MQ/Nack"
@@ -40,6 +41,9 @@ const (
 //   - After `max_receives` deliveries a message moves to "<queue>.dlq".
 type MQClient interface {
 	Send(ctx context.Context, in *SendRequest, opts ...grpc.CallOption) (*SendResponse, error)
+	// SendStream is Send without waiting a round trip per message. mq answers
+	// every request once, in order, so the nth response acks the nth request.
+	SendStream(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[SendRequest, SendResponse], error)
 	Receive(ctx context.Context, in *ReceiveRequest, opts ...grpc.CallOption) (*ReceiveResponse, error)
 	Ack(ctx context.Context, in *AckRequest, opts ...grpc.CallOption) (*AckResponse, error)
 	Nack(ctx context.Context, in *NackRequest, opts ...grpc.CallOption) (*NackResponse, error)
@@ -67,6 +71,19 @@ func (c *mQClient) Send(ctx context.Context, in *SendRequest, opts ...grpc.CallO
 	}
 	return out, nil
 }
+
+func (c *mQClient) SendStream(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[SendRequest, SendResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &MQ_ServiceDesc.Streams[0], MQ_SendStream_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SendRequest, SendResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type MQ_SendStreamClient = grpc.BidiStreamingClient[SendRequest, SendResponse]
 
 func (c *mQClient) Receive(ctx context.Context, in *ReceiveRequest, opts ...grpc.CallOption) (*ReceiveResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -149,6 +166,9 @@ func (c *mQClient) Redrive(ctx context.Context, in *RedriveRequest, opts ...grpc
 //   - After `max_receives` deliveries a message moves to "<queue>.dlq".
 type MQServer interface {
 	Send(context.Context, *SendRequest) (*SendResponse, error)
+	// SendStream is Send without waiting a round trip per message. mq answers
+	// every request once, in order, so the nth response acks the nth request.
+	SendStream(grpc.BidiStreamingServer[SendRequest, SendResponse]) error
 	Receive(context.Context, *ReceiveRequest) (*ReceiveResponse, error)
 	Ack(context.Context, *AckRequest) (*AckResponse, error)
 	Nack(context.Context, *NackRequest) (*NackResponse, error)
@@ -169,6 +189,9 @@ type UnimplementedMQServer struct{}
 
 func (UnimplementedMQServer) Send(context.Context, *SendRequest) (*SendResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Send not implemented")
+}
+func (UnimplementedMQServer) SendStream(grpc.BidiStreamingServer[SendRequest, SendResponse]) error {
+	return status.Error(codes.Unimplemented, "method SendStream not implemented")
 }
 func (UnimplementedMQServer) Receive(context.Context, *ReceiveRequest) (*ReceiveResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Receive not implemented")
@@ -229,6 +252,13 @@ func _MQ_Send_Handler(srv interface{}, ctx context.Context, dec func(interface{}
 	}
 	return interceptor(ctx, in, info, handler)
 }
+
+func _MQ_SendStream_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(MQServer).SendStream(&grpc.GenericServerStream[SendRequest, SendResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type MQ_SendStreamServer = grpc.BidiStreamingServer[SendRequest, SendResponse]
 
 func _MQ_Receive_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ReceiveRequest)
@@ -396,6 +426,13 @@ var MQ_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _MQ_Redrive_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "SendStream",
+			Handler:       _MQ_SendStream_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "mq/v1/mq.proto",
 }

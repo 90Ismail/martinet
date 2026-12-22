@@ -11,6 +11,9 @@ option go_package = "github.com/90Ismail/martinet/gen/mq/v1;mqv1";
 //   - After `max_receives` deliveries a message moves to "<queue>.dlq".
 service MQ {
   rpc Send(SendRequest) returns (SendResponse);
+  // SendStream is Send without waiting a round trip per message. mq answers
+  // every request once, in order, so the nth response acks the nth request.
+  rpc SendStream(stream SendRequest) returns (stream SendResponse);
   rpc Receive(ReceiveRequest) returns (ReceiveResponse);
   rpc Ack(AckRequest) returns (AckResponse);
   rpc Nack(NackRequest) returns (NackResponse);
@@ -36,8 +39,14 @@ message SendRequest {
   bytes body = 2;
   map<string, string> attributes = 3;
   int64 delay_ms = 4;
+  // Chosen by the client. Sending the same send_id to the same queue again
+  // within mq's dedup window queues nothing. Empty = never deduplicated.
+  string send_id = 5;
 }
-message SendResponse { string id = 1; }
+message SendResponse {
+  string id = 1;
+  bool duplicate = 2; // already queued earlier; id is that first message
+}
 
 message ReceiveRequest {
   string queue = 1;

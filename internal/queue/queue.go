@@ -30,6 +30,7 @@ const (
 	AttrAttempt        = "attempt"
 	AttrReason         = "dead_reason"
 	AttrDeadAt         = "dead_at_ms"
+	AttrDeadID         = "dead_id" // new on every trip to the DLQ
 )
 
 // Client wraps the generated MQ stub.

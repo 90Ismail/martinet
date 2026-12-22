@@ -1,49 +1,26 @@
 #!/usr/bin/env bash
-# Commit the journal-checksum, Parquet-lab and README changes as three
-# commits under your own git identity. Does not push.
+# Commit Experiments 9 and 10 under your own git identity, with no co-author.
+# Does not push.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 echo "committing as: $(git config user.name) <$(git config user.email)> on $(git branch --show-current)"
 
-gofmt -l cmd internal parquet | grep . && { echo "run 'make fmt' first" >&2; exit 1; }
+[ -z "$(gofmt -l cmd internal parquet)" ] || { echo "run 'make fmt' first" >&2; exit 1; }
 go vet ./...
-go test -count=1 ./...
+go test ./...
 
-# commit <message> <paths...>: commits exactly these paths, whatever else is staged.
-commit() {
-  local msg=$1; shift
-  git add -- "$@"
-  git commit -q -m "$msg" -- "$@"
-  git log --oneline -1
-}
+git add .mcp.json Makefile README.md cmd gen internal proto scripts
+git commit -q -m "Experiments 9 and 10: an AI agent on call, and a broken network
 
-commit "mq: checksum every journal line
+martinet-mcp serves the DLQ, delivery history and endpoint health to an
+AI agent as MCP tools, with replays that are safe to retry.
 
-Each journal line is now '<crc32c> <json>', like carnet's WAL. Replay
-tells a torn last line (crash mid-write, dropped) apart from a complete
-line with a bad checksum (disk corruption): only that record is skipped,
-and the journal as found is kept as mq.journal.corrupt before compaction.
-Before, the first bad line stopped replay and compaction then erased
-everything after it. Old journals without checksums still load and are
-rewritten in the new format. mq logs what replay found at startup." \
-  internal/mq/journal.go internal/mq/journal_test.go cmd/mq/main.go scripts/mq-restart.sh
+Futures over a gRPC stream, tested behind a proxy that loses requests,
+loses responses and cuts connections. mq drops repeated send IDs, so a
+resend is safe. A trace of every send is stored with Parquet encodings."
 
-commit "parquet: column encodings from scratch, benchmarked on attempts
-
-PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY and
-DELTA_BYTE_ARRAY, checked byte-for-byte against parquet-go in tests.
-A small columnar file (columns, then a footer) picks the smallest
-encoding per column. parquetlab bench compares size, speed and memory;
-archive reads the attempts log into a column file; cat reads one column
-without touching the rest." \
-  parquet cmd/parquetlab go.mod go.sum Makefile .gitignore
-
-commit "README: one webhook through the system, experiment by experiment
-
-New intro. Adds Experiment 0 (one webhook, start to finish) and orders
-the rest so each starts where the last left off: queue, crash survival,
-retries, circuit breaker, storage engine, BigQuery, Parquet encodings." \
-  README.md scripts/commit.sh
-
-echo
-git status --short
+if git log -1 --format='%an %ae %cn %ce %B' | grep -iE 'claude|anthropic|co-authored-by'; then
+  echo "the commit credits someone else; undo with: git reset --soft HEAD~1" >&2
+  exit 1
+fi
+git log -1 --stat --format='%h  %an  %s'

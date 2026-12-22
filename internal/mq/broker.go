@@ -89,6 +89,7 @@ type Broker struct {
 	now         func() time.Time
 	j           *journal // nil = in-memory only
 	shareBy     string   // attribute ready messages are shared fairly by
+	dedup       dedup
 }
 
 var ErrUnknownReceipt = errors.New("mq: unknown or expired receipt")
@@ -96,7 +97,8 @@ var ErrUnknownReceipt = errors.New("mq: unknown or expired receipt")
 // New returns a broker; messages received more than maxReceives times are
 // dead-lettered automatically (poison message protection).
 func New(maxReceives uint32) *Broker {
-	return &Broker{queues: map[string]*queue{}, maxReceives: maxReceives, now: time.Now}
+	return &Broker{queues: map[string]*queue{}, maxReceives: maxReceives, now: time.Now,
+		dedup: dedup{window: 5 * time.Minute, ids: map[string]string{}}}
 }
 
 // DLQName is the dead letter queue for q.
@@ -137,13 +139,8 @@ func (b *Broker) enqueue(q *queue, m *Message, delay time.Duration) {
 
 // Send adds a message, visible after delay.
 func (b *Broker) Send(queue string, body []byte, attrs map[string]string, delay time.Duration) string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	m := &Message{ID: newID(), Queue: queue, Body: body, Attributes: attrs, EnqueuedAt: b.now()}
-	q := b.q(queue)
-	q.stats.Sent++
-	b.enqueue(q, m, delay)
-	return m.ID
+	id, _ := b.SendOnce(queue, "", body, attrs, delay)
+	return id
 }
 
 // promote moves due delayed messages and expired leases back to ready.
@@ -173,6 +170,11 @@ func (b *Broker) deadLetter(q *queue, m *Message, reason string) {
 	}
 	m.Attributes["dead_reason"] = reason
 	m.Attributes["dead_at_ms"] = itoa(b.now().UnixMilli())
+	// A fresh ID per trip to the DLQ, not per message: a message that is
+	// replayed and dies again gets a new one. Redriving by dead_id moves
+	// exactly the entry someone looked at, never a later death of the same
+	// delivery, so repeating that redrive is harmless.
+	m.Attributes["dead_id"] = newID()
 	q.stats.DeadLettered++
 	d := b.q(DLQName(q.name))
 	d.stats.Sent++
@@ -288,6 +290,7 @@ func (b *Broker) Redrive(queue string, max int, match func(*Message) bool) int {
 			m.ReceiveCount = 0
 			delete(m.Attributes, "dead_reason")
 			delete(m.Attributes, "dead_at_ms")
+			delete(m.Attributes, "dead_id")
 			b.logPut(q.name, m, time.Time{})
 			q.ready.push(m)
 			moved++

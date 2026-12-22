@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -41,7 +42,27 @@ func (s *server) Send(_ context.Context, r *mqv1.SendRequest) (*mqv1.SendRespons
 	if r.Queue == "" {
 		return nil, status.Error(codes.InvalidArgument, "queue required")
 	}
-	return &mqv1.SendResponse{Id: s.b.Send(r.Queue, r.Body, r.Attributes, ms(r.DelayMs))}, nil
+	id, dup := s.b.SendOnce(r.Queue, r.SendId, r.Body, r.Attributes, ms(r.DelayMs))
+	return &mqv1.SendResponse{Id: id, Duplicate: dup}, nil
+}
+
+func (s *server) SendStream(st mqv1.MQ_SendStreamServer) error {
+	for {
+		r, err := st.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		resp, err := s.Send(st.Context(), r)
+		if err != nil {
+			return err
+		}
+		if err := st.Send(resp); err != nil {
+			return err
+		}
+	}
 }
 
 func (s *server) Receive(ctx context.Context, r *mqv1.ReceiveRequest) (*mqv1.ReceiveResponse, error) {
@@ -138,6 +159,7 @@ func main() {
 	}
 	b.ShareBy(shareBy)
 	log.Info("fair sharing", "by", shareBy)
+	b.DedupFor(platform.EnvDuration("MQ_DEDUP_WINDOW", 5*time.Minute))
 
 	gs, hs := platform.GRPCServer()
 	mqv1.RegisterMQServer(gs, &server{b: b})

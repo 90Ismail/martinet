@@ -1,6 +1,6 @@
 # Martinet
 
-Martinet is a webhook delivery system I built to learn the ideas in *Designing Data-Intensive Applications* by building them. The interesting parts are written from scratch: a storage engine, a message queue, a stream processor and a lab for Parquet encodings. Open any of them up, break it and watch what happens.
+Martinet is a webhook delivery system I built to learn the ideas in *Designing Data-Intensive Applications* by building them. The interesting parts are written from scratch: a storage engine, a message queue, a stream processor, a lab for Parquet encodings and an MCP server that lets an AI agent work the on-call. Open any of them up, break it and watch what happens.
 
 An app publishes an event like `order.created`, and Martinet delivers it to every URL subscribed to it. If a URL is down, Martinet retries later. If it stays down, the delivery lands in a dead letter queue, where you can inspect it and replay it.
 
@@ -17,6 +17,8 @@ The name is French for the swift, a bird that almost never lands.
 | **pouls** (C++) | Stream processing: counting failures in time windows, even when events arrive late |
 | **carnet** (C++) | How databases store data: a log-structured merge-tree with a write-ahead log, sorted files, bloom filters and compaction |
 | **parquet** (Go) | How analytics files stay small: Parquet's column encodings, benchmarked on Martinet's own data |
+| **futures and streams** (Go) | What a remote call can't tell you: timeouts, retries that are safe to repeat, and backpressure, tested on a network that breaks on purpose |
+| **martinet-mcp** (Go) | Letting an AI agent operate the system: the Model Context Protocol, tool output that fits in a context window, and actions that are safe to retry |
 
 The experiments follow one webhook through the system. Each one starts where the last one left off.
 
@@ -218,6 +220,116 @@ What I learned building it:
 go test ./internal/mq -run NoisyNeighbour -v
 ```
 
+## Experiment 9: an AI agent on call
+
+Back to the dead letter queue from Experiment 3. After a bad night it holds thousands of deliveries, and someone has to work out what broke and what to replay. I wanted an AI agent (Claude Code, here) to be able to do that, so `martinet-mcp` serves Martinet as tools over the [Model Context Protocol](https://modelcontextprotocol.io):
+
+| tool | what the agent gets |
+|---|---|
+| `queue_stats` | queue depths, from mq |
+| `dlq_triage` | the whole DLQ grouped by endpoint and failure, biggest group first |
+| `delivery_history` | every attempt for a delivery or an event, from status |
+| `endpoint_health` | circuit breaker state per endpoint, from pouls |
+| `dlq_replay` | replays one triage group. Only exists with `MCP_ALLOW_WRITES=1` |
+
+The protocol is written from the spec in [`internal/mcp/server.go`](internal/mcp/server.go), about 200 lines. Over stdio it's JSON-RPC 2.0, one JSON object per line: `initialize`, then `tools/list` to find out what exists, then `tools/call`. The interesting part was the tools themselves ([`internal/oncall`](internal/oncall/oncall.go)), because an agent isn't a person with a CLI.
+
+**An agent reads everything you give it.** The obvious tool wraps `martinetctl dlq list`. From `TestTriageFitsInAContextWindow`, with 10,000 dead letters from four endpoints failing five different ways:
+
+| | bytes | ~tokens |
+|---|---|---|
+| list every dead letter | 5,676,260 | 1,419,065 |
+| `dlq_triage` | 2,901 | 725 |
+
+The list doesn't fit in any context window. Triage boils each reason down to a signature (`dial tcp 10.0.3.7:443: connection refused` and `dial tcp 10.0.3.9:443: connection refused` are the same problem) and groups by endpoint and signature. That's five groups and 725 tokens, and it's what a person would have done by eye anyway.
+
+**An agent retries.** A tool call times out on the agent's side, or the model loses track of what it already did, and the same call comes in again. "Replay everything for this endpoint" is not safe to repeat: by the second call, some replayed deliveries have failed again and new ones have died. From `TestRetriedReplayOnlyMovesWhatTheAgentSaw`, where the agent sees 30 dead letters, replays them, then retries:
+
+| | first call | the retry | left in the DLQ |
+|---|---|---|---|
+| replay everything for the subscription | 30 | 15 it never saw | 10 |
+| replay the group as of the triage | 30 | 0 | 25 |
+
+The fix is to replay what you saw, not what's there now. Triage returns `as_of_ms`, the newest dead letter in its snapshot, and `dlq_replay` takes it back and only moves letters in that group that died at or before it. To make "exactly that letter" possible, `mq` now gives every trip to the DLQ its own `dead_id`, and replay redrives by `dead_id`. A delivery that is replayed and dies again gets a new `dead_id` and a later `dead_at_ms`, so a stale retry can't touch it. It's the same idea as the idempotency key in Experiment 0, from the other side.
+
+What I learned building it:
+- **Tool errors and protocol errors are different.** An unknown method is a JSON-RPC error, because the client is broken. A tool that runs and fails (mq is down, a misspelled argument) returns a normal result with `isError`, so the model reads the message and tries something else. Arguments are decoded strictly: `{"grup": ...}` is an error, not a replay of the empty group.
+- **stdout belongs to the protocol.** Every other Martinet service logs JSON to stdout. One log line there and the client sees garbage, so `martinet-mcp` logs to stderr, including every tool call with its arguments. That's the audit trail of what the agent did.
+- **What the agent can see is a design decision.** Jobs carry the subscription's signing secret and the tenant's payload. Neither is needed to triage, so neither is ever returned, and the test fails if `whsec_` or a customer ID shows up.
+- **Small blast radius by default.** Read-only unless `MCP_ALLOW_WRITES=1`. `dlq_replay` has a `dry_run`, moves at most 1,000 per call and replays oldest first. It isn't atomic: if it fails halfway, calling it again finishes the job, for the same reason a retry is safe.
+- **Don't compare clocks across machines.** `as_of_ms` comes from mq's own `dead_at_ms` values, not from the time on the machine running `martinet-mcp`. A clock that's a few seconds ahead would otherwise quietly widen the replay.
+- **Descriptions are the interface.** The model decides which tool to call from its description alone, so they say when to use it ("start here when deliveries are failing") and what to check first ("replaying into an OPEN endpoint just dead-letters again").
+
+[`.mcp.json`](.mcp.json) registers the server, so Claude Code opened in this repo offers it. Then ask it something like "the DLQ is filling up, what's going on?". To let it replay, run it with writes on:
+
+```bash
+claude mcp add martinet-rw -e MCP_ALLOW_WRITES=1 -- go run ./cmd/martinet-mcp
+go test ./internal/oncall ./internal/mcp -v     # the numbers above, no stack needed
+```
+
+## Experiment 10: futures, streams and a broken network
+
+Back to step 3 of Experiment 0, where fanout puts jobs on mq. It makes one gRPC call per job and waits for each answer. A remote call looks like a function call, but it can also take forever, or fail without telling you whether it worked. DDIA ch. 4 names two tools that stop hiding this: **futures**, and gRPC **streams**. ch. 8 lists the ways a network breaks. This experiment puts the two together.
+
+```
+Publish ──▶ unacked [m1 m2 m3 m4] ──SendStream──▶ mq
+              ▲                                    │
+              └── ack resolves the oldest future ◀─┘
+```
+
+`Publish` returns a future straight away ([`internal/future`](internal/future/future.go)). All messages go down one long-lived stream, and mq's acks resolve the futures in order ([`internal/queue/publisher.go`](internal/queue/publisher.go)). It's an experiment next to the real path: fanout still uses plain calls.
+
+**Waiting is the slow part.** From `TestLatencyIsPaidOncePerWait`, 500 sends over a connection with a 4ms round trip:
+
+| | time | messages out of place |
+|---|---|---|
+| one call at a time | 2.5s | 0 |
+| a future per unary call | 22ms | 499 |
+| futures over one stream | 14ms | 0 |
+
+Futures alone fix the speed but lose the order, because every call races the others. A stream keeps both.
+
+**Then break it.** [`internal/faults`](internal/faults/proxy.go) is a small TCP proxy that loses requests, loses responses or cuts connections, so gRPC sees a real broken network and not a mock. `TestATimeoutDoesNotSayWhatHappened` is DDIA's figure 8-1 as a test: one `Send`, three different failures, and then a retry.
+
+| what broke | what the client sees | queued | after a plain retry | after a retry with a `send_id` |
+|---|---|---|---|---|
+| the request was lost | `DeadlineExceeded` | 0 | 1 | 1 |
+| the server was paused | `DeadlineExceeded` | 1 | **2** | 1 |
+| the response was lost | `DeadlineExceeded` | 1 | **2** | 1 |
+
+The error is the same every time, so the client can't know whether to retry. The way out is to make retrying safe: each send carries a `send_id`, and mq remembers the ones it accepted for `MQ_DEDUP_WINDOW` (5 minutes by default, [`internal/mq/dedup.go`](internal/mq/dedup.go)).
+
+A stream makes the question bigger. When it breaks, up to a whole window of messages is in doubt, not just one. `Publisher` reconnects and resends all of them. From `TestStreamSurvivesCuts`, 5,000 messages with the connection cut 10 times:
+
+| | lost | duplicates | in order |
+|---|---|---|---|
+| resend | 0 | 290–790, depending on the run | no |
+| resend with a `send_id` | 0 | 0 | yes |
+
+**Then ask what really happened.** The client can't tell a lost request from a lost response when the connection breaks, but it can afterwards: mq's ack says `duplicate` if it already had the message. `Publisher.OnAck` feeds a trace of every send ([`internal/queue/trace.go`](internal/queue/trace.go)), and Experiment 7's encodings store it as columns. From `TestTraceSaysWhichResendsWereNeeded`, 5,000 sends and 10 cuts:
+
+| column | encoding picked | bytes |
+|---|---|---|
+| `send_id` | DELTA_BYTE_ARRAY | ~253,000 |
+| `sent_at_us` | DELTA_BINARY_PACKED | ~5,000 |
+| `ack_us` | DELTA_BINARY_PACKED | ~7,300 |
+| `tries` | RLE_DICTIONARY | 79 |
+| `duplicate` | RLE_DICTIONARY | ~75 |
+
+About 2,400 messages were resent. mq already had 700–960 of them (the response was lost) and needed the rest (the request was lost). Answering that reads `tries` and `duplicate`: about 760 bytes of a 266 KB file, footer included. The IDs are 95% of the file, and the question never touches them.
+
+What I learned building it:
+- **A dead connection looks like a slow one.** With responses silently lost, nothing returns an error. The only signal is that acks stopped, so `Publisher` gives up on a stream after 5s without one.
+- **A new call isn't a new connection.** gRPC runs every call over one TCP connection, so retrying on a silent one hangs again. The test checks this. `Publisher` dials again every time.
+- **Futures need a limit.** If mq is slow, unlimited futures are just another queue, in memory and with no journal. `Publish` blocks once 256 messages are unacked (`PUBLISH_WINDOW`).
+- **It's still not exactly-once.** mq forgets the IDs after the window, or when it restarts, and a later resend is queued again. Receivers still need the delivery ID.
+
+```bash
+go test ./cmd/mq -v     # every number above, no stack needed
+TRACE_OUT=$PWD/sends.mcol go test ./cmd/mq -run Trace -count=1    # keep the trace
+go run ./cmd/parquetlab bench -in sends.mcol                      # every encoding on every column
+```
+
 ## Run it
 
 You need Docker and Go.
@@ -244,6 +356,8 @@ internal/mq     message queue       broker.go, then journal.go for durability, f
 cpp/pouls       stream processor    start with src/window.cc
 cpp/carnet      storage engine      start with src/db.cc
 parquet         column encodings    delta.go, then encoding.go for dictionaries
+internal/queue  mq client           publisher.go for futures over a stream, internal/faults to break it
+internal/mcp    MCP protocol        server.go, then internal/oncall for the tools
 docs/           diagrams + BigQuery queries
 ```
 
@@ -252,3 +366,4 @@ docs/           diagrams + BigQuery queries
 - Write real `.parquet` files (page headers and Thrift metadata) that DuckDB and BigQuery can open directly.
 - Replicate carnet across three nodes with Raft.
 - Share courier time fairly, not just messages: cap how many leases one tenant can hold at once.
+- Let the agent close the loop: watch `endpoint_health`, and when a broken endpoint's breaker closes, propose the replay for a human to approve.

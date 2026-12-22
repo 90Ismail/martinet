@@ -98,3 +98,31 @@ func TestExplicitDeadLetter(t *testing.T) {
 		t.Fatal("explicit dead letter")
 	}
 }
+
+func TestDeadIDIsNewOnEveryTripToTheDLQ(t *testing.T) {
+	b, _ := newTest(10)
+	b.Send("q", []byte("x"), nil, 0)
+	m := b.Receive("q", 1, time.Second, 0)[0]
+	_ = b.DeadLetter("q", m.Receipt, "http 503")
+	first := b.Peek("q.dlq", 0)[0].Attributes["dead_id"]
+	if first == "" {
+		t.Fatal("dead letter has no dead_id")
+	}
+	byID := func(id string) func(*Message) bool {
+		return func(m *Message) bool { return m.Attributes["dead_id"] == id }
+	}
+	if b.Redrive("q", 0, byID(first)) != 1 {
+		t.Fatal("redrive by dead_id")
+	}
+	if _, ok := b.Peek("q", 0)[0].Attributes["dead_id"]; ok {
+		t.Fatal("a redriven message must not keep its dead_id")
+	}
+	m = b.Receive("q", 1, time.Second, 0)[0]
+	_ = b.DeadLetter("q", m.Receipt, "http 503") // dies again
+	if second := b.Peek("q.dlq", 0)[0].Attributes["dead_id"]; second == "" || second == first {
+		t.Fatalf("second death needs a new dead_id, got %q after %q", second, first)
+	}
+	if b.Redrive("q", 0, byID(first)) != 0 {
+		t.Fatal("repeating the first redrive must not move the second death")
+	}
+}

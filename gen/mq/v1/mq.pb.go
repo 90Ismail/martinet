@@ -114,11 +114,14 @@ func (x *Message) GetReceipt() string {
 }
 
 type SendRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Queue         string                 `protobuf:"bytes,1,opt,name=queue,proto3" json:"queue,omitempty"`
-	Body          []byte                 `protobuf:"bytes,2,opt,name=body,proto3" json:"body,omitempty"`
-	Attributes    map[string]string      `protobuf:"bytes,3,rep,name=attributes,proto3" json:"attributes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	DelayMs       int64                  `protobuf:"varint,4,opt,name=delay_ms,json=delayMs,proto3" json:"delay_ms,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Queue      string                 `protobuf:"bytes,1,opt,name=queue,proto3" json:"queue,omitempty"`
+	Body       []byte                 `protobuf:"bytes,2,opt,name=body,proto3" json:"body,omitempty"`
+	Attributes map[string]string      `protobuf:"bytes,3,rep,name=attributes,proto3" json:"attributes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	DelayMs    int64                  `protobuf:"varint,4,opt,name=delay_ms,json=delayMs,proto3" json:"delay_ms,omitempty"`
+	// Chosen by the client. Sending the same send_id to the same queue again
+	// within mq's dedup window queues nothing. Empty = never deduplicated.
+	SendId        string `protobuf:"bytes,5,opt,name=send_id,json=sendId,proto3" json:"send_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -181,9 +184,17 @@ func (x *SendRequest) GetDelayMs() int64 {
 	return 0
 }
 
+func (x *SendRequest) GetSendId() string {
+	if x != nil {
+		return x.SendId
+	}
+	return ""
+}
+
 type SendResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Duplicate     bool                   `protobuf:"varint,2,opt,name=duplicate,proto3" json:"duplicate,omitempty"` // already queued earlier; id is that first message
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -223,6 +234,13 @@ func (x *SendResponse) GetId() string {
 		return x.Id
 	}
 	return ""
+}
+
+func (x *SendResponse) GetDuplicate() bool {
+	if x != nil {
+		return x.Duplicate
+	}
+	return false
 }
 
 type ReceiveRequest struct {
@@ -978,19 +996,21 @@ const file_mq_v1_mq_proto_rawDesc = "" +
 	"\areceipt\x18\a \x01(\tR\areceipt\x1a=\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd5\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xee\x01\n" +
 	"\vSendRequest\x12\x14\n" +
 	"\x05queue\x18\x01 \x01(\tR\x05queue\x12\x12\n" +
 	"\x04body\x18\x02 \x01(\fR\x04body\x12B\n" +
 	"\n" +
 	"attributes\x18\x03 \x03(\v2\".mq.v1.SendRequest.AttributesEntryR\n" +
 	"attributes\x12\x19\n" +
-	"\bdelay_ms\x18\x04 \x01(\x03R\adelayMs\x1a=\n" +
+	"\bdelay_ms\x18\x04 \x01(\x03R\adelayMs\x12\x17\n" +
+	"\asend_id\x18\x05 \x01(\tR\x06sendId\x1a=\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x1e\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"<\n" +
 	"\fSendResponse\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"v\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1c\n" +
+	"\tduplicate\x18\x02 \x01(\bR\tduplicate\"v\n" +
 	"\x0eReceiveRequest\x12\x14\n" +
 	"\x05queue\x18\x01 \x01(\tR\x05queue\x12\x10\n" +
 	"\x03max\x18\x02 \x01(\rR\x03max\x12#\n" +
@@ -1035,9 +1055,11 @@ const file_mq_v1_mq_proto_rawDesc = "" +
 	"\rattribute_key\x18\x03 \x01(\tR\fattributeKey\x12'\n" +
 	"\x0fattribute_value\x18\x04 \x01(\tR\x0eattributeValue\"'\n" +
 	"\x0fRedriveResponse\x12\x14\n" +
-	"\x05moved\x18\x01 \x01(\rR\x05moved2\xa9\x03\n" +
+	"\x05moved\x18\x01 \x01(\rR\x05moved2\xe4\x03\n" +
 	"\x02MQ\x12/\n" +
-	"\x04Send\x12\x12.mq.v1.SendRequest\x1a\x13.mq.v1.SendResponse\x128\n" +
+	"\x04Send\x12\x12.mq.v1.SendRequest\x1a\x13.mq.v1.SendResponse\x129\n" +
+	"\n" +
+	"SendStream\x12\x12.mq.v1.SendRequest\x1a\x13.mq.v1.SendResponse(\x010\x01\x128\n" +
 	"\aReceive\x12\x15.mq.v1.ReceiveRequest\x1a\x16.mq.v1.ReceiveResponse\x12,\n" +
 	"\x03Ack\x12\x11.mq.v1.AckRequest\x1a\x12.mq.v1.AckResponse\x12/\n" +
 	"\x04Nack\x12\x12.mq.v1.NackRequest\x1a\x13.mq.v1.NackResponse\x12:\n" +
@@ -1088,23 +1110,25 @@ var file_mq_v1_mq_proto_depIdxs = []int32{
 	11, // 3: mq.v1.StatsResponse.queues:type_name -> mq.v1.QueueStats
 	0,  // 4: mq.v1.PeekResponse.messages:type_name -> mq.v1.Message
 	1,  // 5: mq.v1.MQ.Send:input_type -> mq.v1.SendRequest
-	3,  // 6: mq.v1.MQ.Receive:input_type -> mq.v1.ReceiveRequest
-	5,  // 7: mq.v1.MQ.Ack:input_type -> mq.v1.AckRequest
-	7,  // 8: mq.v1.MQ.Nack:input_type -> mq.v1.NackRequest
-	9,  // 9: mq.v1.MQ.DeadLetter:input_type -> mq.v1.DeadLetterRequest
-	10, // 10: mq.v1.MQ.Stats:input_type -> mq.v1.StatsRequest
-	13, // 11: mq.v1.MQ.Peek:input_type -> mq.v1.PeekRequest
-	15, // 12: mq.v1.MQ.Redrive:input_type -> mq.v1.RedriveRequest
-	2,  // 13: mq.v1.MQ.Send:output_type -> mq.v1.SendResponse
-	4,  // 14: mq.v1.MQ.Receive:output_type -> mq.v1.ReceiveResponse
-	6,  // 15: mq.v1.MQ.Ack:output_type -> mq.v1.AckResponse
-	8,  // 16: mq.v1.MQ.Nack:output_type -> mq.v1.NackResponse
-	6,  // 17: mq.v1.MQ.DeadLetter:output_type -> mq.v1.AckResponse
-	12, // 18: mq.v1.MQ.Stats:output_type -> mq.v1.StatsResponse
-	14, // 19: mq.v1.MQ.Peek:output_type -> mq.v1.PeekResponse
-	16, // 20: mq.v1.MQ.Redrive:output_type -> mq.v1.RedriveResponse
-	13, // [13:21] is the sub-list for method output_type
-	5,  // [5:13] is the sub-list for method input_type
+	1,  // 6: mq.v1.MQ.SendStream:input_type -> mq.v1.SendRequest
+	3,  // 7: mq.v1.MQ.Receive:input_type -> mq.v1.ReceiveRequest
+	5,  // 8: mq.v1.MQ.Ack:input_type -> mq.v1.AckRequest
+	7,  // 9: mq.v1.MQ.Nack:input_type -> mq.v1.NackRequest
+	9,  // 10: mq.v1.MQ.DeadLetter:input_type -> mq.v1.DeadLetterRequest
+	10, // 11: mq.v1.MQ.Stats:input_type -> mq.v1.StatsRequest
+	13, // 12: mq.v1.MQ.Peek:input_type -> mq.v1.PeekRequest
+	15, // 13: mq.v1.MQ.Redrive:input_type -> mq.v1.RedriveRequest
+	2,  // 14: mq.v1.MQ.Send:output_type -> mq.v1.SendResponse
+	2,  // 15: mq.v1.MQ.SendStream:output_type -> mq.v1.SendResponse
+	4,  // 16: mq.v1.MQ.Receive:output_type -> mq.v1.ReceiveResponse
+	6,  // 17: mq.v1.MQ.Ack:output_type -> mq.v1.AckResponse
+	8,  // 18: mq.v1.MQ.Nack:output_type -> mq.v1.NackResponse
+	6,  // 19: mq.v1.MQ.DeadLetter:output_type -> mq.v1.AckResponse
+	12, // 20: mq.v1.MQ.Stats:output_type -> mq.v1.StatsResponse
+	14, // 21: mq.v1.MQ.Peek:output_type -> mq.v1.PeekResponse
+	16, // 22: mq.v1.MQ.Redrive:output_type -> mq.v1.RedriveResponse
+	14, // [14:23] is the sub-list for method output_type
+	5,  // [5:14] is the sub-list for method input_type
 	5,  // [5:5] is the sub-list for extension type_name
 	5,  // [5:5] is the sub-list for extension extendee
 	0,  // [0:5] is the sub-list for field type_name
